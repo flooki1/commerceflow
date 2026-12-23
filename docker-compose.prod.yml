@@ -1,0 +1,119 @@
+version: "3.9"
+
+services:
+  # 1. FastAPI Production Backend
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: commerceflow-backend-prod
+    restart: always
+    env_file: .env.production
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:///./data/commerceflow.db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+    volumes:
+      - sqlite_data:/app/data
+      - uploads_data:/app/uploads
+    expose:
+      - "8000"
+    depends_on:
+      - redis
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+
+  # 2. React + Vite Frontend (Optimized Nginx Alpine)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: commerceflow-frontend-prod
+    restart: always
+    expose:
+      - "80"
+    depends_on:
+      - backend
+
+  # 3. Redis In-Memory Cache & Message Broker
+  redis:
+    image: redis:7-alpine
+    container_name: commerceflow-redis-prod
+    restart: always
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    expose:
+      - "6379"
+
+  # 4. Celery Asynchronous Background Worker
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: commerceflow-worker-prod
+    restart: always
+    env_file: .env.production
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:///./data/commerceflow.db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+    volumes:
+      - sqlite_data:/app/data
+      - uploads_data:/app/uploads
+    depends_on:
+      - redis
+      - backend
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=2
+
+  # 5. Celery Beat Scheduler (Abandoned cart reminders & follow-ups)
+  beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: commerceflow-beat-prod
+    restart: always
+    env_file: .env.production
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:///./data/commerceflow.db
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - sqlite_data:/app/data
+    depends_on:
+      - redis
+      - backend
+    command: celery -A app.workers.celery_app beat --loglevel=info
+
+  # 6. Global Edge Reverse Proxy & SSL (Nginx)
+  proxy:
+    image: nginx:alpine
+    container_name: commerceflow-proxy-prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/production.conf:/etc/nginx/conf.d/default.conf:ro
+      - certbot_conf:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+      - uploads_data:/app/uploads:ro
+    depends_on:
+      - backend
+      - frontend
+
+  # 7. Automated SSL Certificate Generator & Renewer
+  certbot:
+    image: certbot/certbot
+    container_name: commerceflow-certbot
+    restart: "no"
+    volumes:
+      - certbot_conf:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+
+volumes:
+  sqlite_data:
+  uploads_data:
+  redis_data:
+  certbot_conf:
+  certbot_www:
